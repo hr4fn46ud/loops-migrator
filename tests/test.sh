@@ -437,6 +437,84 @@ test_read_token_file_warns_on_open_permissions() {
     chmod 600 "$token_file"
 }
 
+test_full_last_page_with_stale_counter_is_accepted() {
+    local records="$TEST_TMP/stale-records" page_json output
+    page_json=$(jq -nc '{data:[range(0;20) | {id:(tostring)}],meta:{next_cursor:null,total_videos:21}}')
+    api_request() { API_HTTP_CODE=200; API_RESPONSE="$page_json"; }
+    output=$(fetch_studio_posts 'https://loops.example' "$records" "$TEST_TMP/stale-raw" 2>&1) || return 1
+    [[ "$output" == *'reports 21 posts but listed 20'* && "$(wc -l <"$records")" -eq 20 ]]
+}
+
+test_listener_survives_stray_requests() {
+    local result
+    start_oauth_listener
+    curl -s -o /dev/null "http://127.0.0.1:${OAUTH_LOOPBACK_PORT}/favicon.ico"
+    curl -s -o /dev/null "http://127.0.0.1:${OAUTH_LOOPBACK_PORT}/callback"
+    curl -s -o /dev/null "http://127.0.0.1:${OAUTH_LOOPBACK_PORT}/callback?code=real&state=s"
+    wait_for_oauth_callback && jq -e '.code == "real"' "$OAUTH_CALLBACK_FILE" >/dev/null
+    result=$?
+    cleanup_oauth_listener
+    return "$result"
+}
+
+test_token_is_not_passed_as_argument() {
+    local args_file="$TEST_TMP/curl-args" stdin_file="$TEST_TMP/curl-stdin"
+    curl() { printf '%s\n' "$@" >"$args_file"; cat >"$stdin_file"; return 7; }
+    API_TOKEN='se"cret'
+    curl_api https://loops.example
+    [[ $? -eq 7 ]] && ! grep -q 'cret' "$args_file" &&
+        [[ "$(<"$stdin_file")" == 'header = "Authorization: Bearer se\"cret"' ]]
+}
+
+test_invalid_post_can_be_skipped() {
+    local backup="$TEST_TMP/skip-invalid" uploads="$TEST_TMP/skip-uploads" output
+    make_import_fixture "$backup"
+    printf 'x' >>"$backup/videos/1.mp4"
+    api_request() { mock_import_api "$@"; }
+    api_upload_video() { basename "$2" >>"$uploads"; API_HTTP_CODE=200; API_RESPONSE='{}'; }
+    API_TOKEN=token
+    ASSUME_YES=1
+    output=$(do_import 'https://target.example' "$backup" 2>&1) && return 1
+    [[ "$output" == *'Nothing was uploaded'* && ! -e "$uploads" ]] || return 1
+    SKIP_INVALID=1
+    (do_import 'https://target.example' "$backup") >/dev/null 2>&1 || return 1
+    [[ "$(<"$uploads")" == '2.mp4' ]]
+}
+
+test_caption_limit_counts_characters() {
+    local backup="$TEST_TMP/caption" item
+    make_import_fixture "$backup"
+    IMPORT_TARGET_CONFIG='{}'
+    item=$(jq -c '.[0] | .studio.caption = ("ü" * 200)' "$backup/posts.json")
+    (LC_ALL=C; prepare_import_item "$backup" "$item") || return 1
+    item=$(jq -c '.[0] | .studio.caption = ("ü" * 201)' "$backup/posts.json")
+    ! prepare_import_item "$backup" "$item" 2>/dev/null
+}
+
+test_partial_export_of_other_account_is_rejected() {
+    local backup="$TEST_TMP/other-account" output
+    mkdir -p "$backup.partial"
+    printf 'https://loops.example\t8\n' >"$backup.partial/.origin"
+    api_request() { API_HTTP_CODE=200; API_RESPONSE='{"data":{"id":"7","username":"alice"}}'; }
+    output=$(API_TOKEN=token do_export 'https://loops.example' "$backup" 2>&1) && return 1
+    [[ "$output" == *'belongs to another account'* ]]
+}
+
+test_verify_detects_missing_posts() {
+    local backup="$TEST_TMP/verify-counts"
+    mkdir -p "$backup"
+    printf '%s\n' '{"format":"loops-migrator","format_version":1,"counts":{"posts":2,"videos_downloaded":0}}' >"$backup/manifest.json"
+    printf '[]\n' >"$backup/posts.json"
+    ! do_verify "$backup" >/dev/null 2>&1
+}
+
+run_test 'full last page with a stale counter is accepted' test_full_last_page_with_stale_counter_is_accepted
+run_test 'OAuth listener survives stray requests' test_listener_survives_stray_requests
+run_test 'token is not passed as a curl argument' test_token_is_not_passed_as_argument
+run_test 'invalid posts can be skipped explicitly' test_invalid_post_can_be_skipped
+run_test 'caption limit counts characters' test_caption_limit_counts_characters
+run_test 'partial export of another account is rejected' test_partial_export_of_other_account_is_rejected
+run_test 'verification detects missing posts' test_verify_detects_missing_posts
 run_test 'source URL validation requires HTTPS' test_source_validation
 run_test 'instance-relative media URL is resolved' test_relative_media_url
 run_test 'unsafe media URL scheme is rejected' test_unsafe_media_scheme_rejected

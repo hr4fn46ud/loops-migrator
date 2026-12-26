@@ -7,7 +7,7 @@
 
 set -o pipefail
 
-SCRIPT_VERSION="0.3.4"
+SCRIPT_VERSION="0.4"
 DEFAULT_SOURCE="${LOOPS_SOURCE:-https://your.loops.tld}"
 REQUEST_DELAY="${REQUEST_DELAY:-0.5}"
 MAX_RETRIES="${MAX_RETRIES:-3}"
@@ -27,6 +27,8 @@ DRY_RUN=0
 ASSUME_YES=0
 ALLOW_SAME_INSTANCE=0
 SKIP_THUMBNAILS=0
+SKIP_INVALID=0
+IMPORT_TEMP_DIR=""
 UPLOAD_UNCERTAIN=0
 AUTH_WRITE=0
 NO_BROWSER=0
@@ -51,7 +53,7 @@ Usage:
   ./loops-migrator.sh verify --output-dir DIR
   ./loops-migrator.sh import --target URL --input-dir DIR
                            [--token TOKEN | --token-file FILE] [--dry-run]
-                           [--skip-thumbnails] [--yes] [--debug]
+                           [--skip-thumbnails] [--skip-invalid] [--yes] [--debug]
   ./loops-migrator.sh --version
 
 Options:
@@ -70,6 +72,7 @@ Options:
   --force            Replace an existing backup or OAuth token file
   --dry-run          Validate an import without uploading anything
   --skip-thumbnails  Import videos without custom thumbnails
+  --skip-invalid     Import the valid posts even if others fail validation
   --yes              Skip the import confirmation prompt
   --allow-same-instance  Permit re-publishing to the original source instance
   --allow-http       Allow plain HTTP for a local/test instance
@@ -92,14 +95,14 @@ require_option_value() {
 }
 
 check_deps() {
-    local missing=() command_name
+    local missing_tools=() command_name
     for command_name in curl jq; do
-        command -v "$command_name" >/dev/null 2>&1 || missing+=("$command_name")
+        command -v "$command_name" >/dev/null 2>&1 || missing_tools+=("$command_name")
     done
     if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
-        missing+=("shasum/sha256sum")
+        missing_tools+=("shasum/sha256sum")
     fi
-    [[ ${#missing[@]} -eq 0 ]] || die "Missing required tools: ${missing[*]}"
+    [[ ${#missing_tools[@]} -eq 0 ]] || die "Missing required tools: ${missing_tools[*]}"
 }
 
 validate_runtime_options() {
@@ -158,6 +161,19 @@ read_token_file() {
     fi
 }
 
+# Escape a value for a double-quoted string in a curl config or form option.
+curl_quote() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
+
+# Pass the bearer token through stdin so it never shows up in the process list.
+curl_api() {
+    if [[ -z "$API_TOKEN" ]]; then
+        curl "$@"
+    else
+        printf 'header = "Authorization: Bearer %s"\n' "$(curl_quote "$API_TOKEN")" | curl -K - "$@"
+        return "${PIPESTATUS[1]}"
+    fi
+}
+
 oauth_post() {
     local request_url="$1" request_body="$2" response_file headers_file http_code curl_rc
     local attempt=0 retry_delay retry_after
@@ -213,9 +229,9 @@ start_oauth_listener() {
 import html
 import json
 import os
-import socket
 import sys
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -223,42 +239,46 @@ result_path = sys.argv[1]
 port_path = sys.argv[2]
 
 
+def store_result(payload):
+    fd, temporary_path = tempfile.mkstemp(dir=os.path.dirname(result_path))
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(payload, output)
+    os.replace(temporary_path, result_path)
+
+
 class CallbackHandler(BaseHTTPRequestHandler):
+    # Browsers may open speculative connections without ever sending a request.
+    timeout = 5
+
     def do_GET(self):
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
         payload = {
-            "code": query.get("code", [""])[0],
-            "state": query.get("state", [""])[0],
-            "error": query.get("error", [""])[0],
-            "error_description": query.get("error_description", [""])[0],
+            key: query.get(key, [""])[0]
+            for key in ("code", "state", "error", "error_description")
         }
-        if parsed.path != "/callback":
-            self.send_response(404)
-            title = "Invalid callback"
-            message = "This is not the expected Loops OAuth callback."
-        else:
-            fd, temporary_path = tempfile.mkstemp(dir=os.path.dirname(result_path))
-            try:
-                os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    json.dump(payload, output)
-                os.replace(temporary_path, result_path)
-            finally:
-                if os.path.exists(temporary_path):
-                    os.unlink(temporary_path)
-            self.send_response(200)
+        if parsed.path != "/callback" or not (payload["code"] or payload["error"]):
+            self.reply(404, "Invalid callback",
+                       "This is not the expected Loops OAuth callback.")
+            return
+        # Answer first: the migrator stops this listener once the result exists.
+        try:
             if payload["error"]:
-                title = "Authorization declined"
-                message = payload["error_description"] or payload["error"]
+                self.reply(200, "Authorization declined",
+                           payload["error_description"] or payload["error"])
             else:
-                title = "Authorization received"
-                message = "You can close this window and return to Loops Migrator."
+                self.reply(200, "Authorization received",
+                           "You can close this window and return to Loops Migrator.")
+        finally:
+            store_result(payload)
+
+    def reply(self, status, title, message):
         body = ("<!doctype html><meta charset=utf-8><title>{0}</title>"
                 "<style>body{{font:18px system-ui;max-width:42rem;margin:10vh auto;padding:2rem}}"
                 "h1{{font-size:1.6rem}}</style><h1>{0}</h1><p>{1}</p>").format(
                     html.escape(title), html.escape(message))
         encoded = body.encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
@@ -268,18 +288,19 @@ class CallbackHandler(BaseHTTPRequestHandler):
         pass
 
 
-# Bind the loopback socket first, then report the chosen port so the
-# redirect URI can never reference a port another process has taken.
-listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-listener.bind(("127.0.0.1", 0))
-listener.listen(1)
-with open(port_path, "w", encoding="ascii") as port_output:
-    port_output.write(str(listener.getsockname()[1]))
+# The socket is bound before the port is reported, so the redirect URI can
+# never reference a port another process has taken.
+server = HTTPServer(("127.0.0.1", 0), CallbackHandler)
+with open(port_path + ".tmp", "w", encoding="ascii") as port_output:
+    port_output.write(str(server.server_address[1]))
+os.replace(port_path + ".tmp", port_path)
 
-server = HTTPServer(("127.0.0.1", 0), CallbackHandler, bind_and_activate=False)
-server.socket = listener
-server.timeout = 300
-server.handle_request()
+# Keep serving until the real callback arrives; favicon requests and stray
+# connections must not use up the listener.
+deadline = time.monotonic() + 300
+while not os.path.exists(result_path) and time.monotonic() < deadline:
+    server.timeout = max(0.1, deadline - time.monotonic())
+    server.handle_request()
 server.server_close()
 PY
     OAUTH_LISTENER_PID=$!
@@ -369,6 +390,10 @@ do_auth() {
     local source="$1" token_file="$2" client_name="$3" scopes redirect_uri
     local registration_payload client_id client_secret state authorization_url authorization_input
     local authorization_code returned_state token_payload access_token callback_error callback_description
+    [[ -n "$token_file" ]] || die "auth requires --token-file FILE or LOOPS_TOKEN_FILE."
+    [[ ! -e "$token_file" || "$FORCE" -eq 1 ]] || \
+        die "Token file already exists: ${token_file}. Use --force to replace it."
+
     scopes=$(oauth_scopes)
     if [[ "$AUTH_MANUAL" -eq 1 ]]; then
         redirect_uri='urn:ietf:wg:oauth:2.0:oob'
@@ -377,14 +402,12 @@ do_auth() {
             die "python3 is required for the automatic OAuth callback. Install it or use --manual-code."
         # Bind the loopback listener first so the redirect URI references a
         # port that is already reserved and cannot be taken by another process.
+        trap 'cleanup_oauth_listener' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         start_oauth_listener
-        trap 'cleanup_oauth_listener' EXIT INT TERM
         redirect_uri="http://127.0.0.1:${OAUTH_LOOPBACK_PORT}/callback"
     fi
-
-    [[ -n "$token_file" ]] || die "auth requires --token-file FILE or LOOPS_TOKEN_FILE."
-    [[ ! -e "$token_file" || "$FORCE" -eq 1 ]] || \
-        die "Token file already exists: ${token_file}. Use --force to replace it."
 
     echo "=== Loops OAuth setup ==="
     echo "Instance: ${source}"
@@ -392,7 +415,7 @@ do_auth() {
     echo ""
     echo "  Registering OAuth client ..."
     registration_payload=$(jq -nc --arg name "$client_name" --arg redirect "$redirect_uri" \
-        --arg scopes "$scopes" --arg website 'https://github.com/netherwraith/loops-migrator' \
+        --arg scopes "$scopes" --arg website 'https://github.com/hr4fn46ud/loops-migrator' \
         '{client_name:$name,redirect_uris:[$redirect],scopes:$scopes,website:$website}')
     oauth_post "${source}/api/v1/apps" "$registration_payload"
     require_api_success "OAuth client registration"
@@ -474,11 +497,10 @@ api_request() {
         local curl_options=(-sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$REQUEST_TIMEOUT"
             -D "$headers_file" -o "$response_file" -w '%{http_code}' -X "$method"
             -H 'Accept: application/json')
-        [[ -n "$API_TOKEN" ]] && curl_options+=(-H "Authorization: Bearer ${API_TOKEN}")
         [[ "$DEBUG" -eq 1 ]] && echo "  -> ${method} ${request_url}" >&2
         rdelay
         curl_rc=0
-        http_code=$(curl "${curl_options[@]}" "$request_url") || curl_rc=$?
+        http_code=$(curl_api "${curl_options[@]}" "$request_url") || curl_rc=$?
         API_RESPONSE=$(<"$response_file")
         API_HTTP_CODE="${http_code:-000}"
         retry_after=$(tr -d '\r' <"$headers_file" | sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*//p' | tail -n 1)
@@ -538,6 +560,11 @@ safe_id() {
     printf '%s' "$cleaned"
 }
 
+# Loops serves this image while a post has no thumbnail of its own.
+is_placeholder_thumbnail() {
+    [[ "${1%%\?*}" == */video-placeholder.jpg ]]
+}
+
 media_extension() {
     local media_url="$1" fallback="$2" clean_path extension
     clean_path="${media_url%%\?*}"
@@ -564,7 +591,7 @@ file_size() {
 
 download_media() {
     local media_url="$1" destination="$2" label="$3"
-    local partial_file="${destination}.part" headers_file http_code curl_rc content_type
+    local partial_file="${destination}.part" headers_file http_code curl_rc content_type allowed_protocols='=https'
     local attempt=0 retry_delay retry_after
 
     if [[ -s "$destination" ]]; then
@@ -573,19 +600,30 @@ download_media() {
         return 0
     fi
 
+    [[ "$ALLOW_HTTP" -eq 1 ]] && allowed_protocols='=http,https'
     mkdir -p "$(dirname "$destination")"
     while true; do
         headers_file=$(mktemp)
         [[ "$DEBUG" -eq 1 ]] && echo "  -> GET media ${media_url}" >&2
         rdelay
         curl_rc=0
-        http_code=$(curl -sS -L --connect-timeout "$CONNECT_TIMEOUT" --max-time 0 \
-            -D "$headers_file" -o "$partial_file" -w '%{http_code}' "$media_url") || curl_rc=$?
+        # No total time limit, but give up on transfers that stall completely.
+        http_code=$(curl -sS -L --proto "$allowed_protocols" --connect-timeout "$CONNECT_TIMEOUT" --max-time 0 \
+            --speed-limit 1 --speed-time "$REQUEST_TIMEOUT" \
+            -D "$headers_file" -o "$partial_file" -w '%{http_code} %{content_type}' "$media_url") || curl_rc=$?
+        content_type="${http_code#* }"
+        http_code="${http_code%% *}"
         retry_after=$(tr -d '\r' <"$headers_file" | sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*//p' | tail -n 1)
-        content_type=$(tr -d '\r' <"$headers_file" | sed -n 's/^[Cc]ontent-[Tt]ype:[[:space:]]*//p' | tail -n 1)
         rm -f "$headers_file"
 
         if [[ "$curl_rc" -eq 0 && "$http_code" =~ ^2[0-9][0-9]$ && -s "$partial_file" ]]; then
+            case "$content_type" in
+                text/*|application/json*|application/xml*|application/xhtml*)
+                    rm -f "$partial_file"
+                    warn "Could not download ${label}: the server sent ${content_type} instead of media."
+                    return 1
+                    ;;
+            esac
             mv "$partial_file" "$destination"
             DOWNLOAD_CONTENT_TYPE="$content_type"
             return 0
@@ -617,7 +655,7 @@ file_metadata() {
 
 fetch_studio_posts() {
     local source="$1" records_file="$2" raw_pages_dir="$3"
-    local cursor="" seen_cursors="" page=0 count next total_so_far=0 encoded request_url
+    local cursor="" seen_cursors="" page=0 count next total_so_far=0 encoded request_url reported
     : >"$records_file"
     mkdir -p "$raw_pages_dir"
 
@@ -641,17 +679,21 @@ fetch_studio_posts() {
 
         [[ "$count" -eq 0 ]] && break
         if [[ -z "$next" ]]; then
-            if [[ "$count" -lt 20 ]] || jq -e --argjson seen "$total_so_far" \
-                '(.meta.total_videos? | tonumber?) as $total | $total != null and $seen >= $total' \
-                <<<"$API_RESPONSE" >/dev/null; then
-                break
-            fi
+            # Loops always sends next_cursor; an explicit null marks the last page.
+            jq -e '.meta | type == "object" and has("next_cursor")' <<<"$API_RESPONSE" >/dev/null && break
+            [[ "$count" -lt 20 ]] && break
             die "Studio returned a full page without a next cursor; refusing a possibly truncated backup."
         fi
         grep -qxF -- "$next" <<<"$seen_cursors" && die "Studio returned a repeated page cursor."
         seen_cursors="${seen_cursors}${next}"$'\n'
         cursor="$next"
     done
+
+    reported=$(jq -r '.meta.total_videos? // empty' <<<"$API_RESPONSE")
+    if [[ "$reported" =~ ^[0-9]+$ && "$total_so_far" -lt "$reported" ]]; then
+        warn "Loops reports ${reported} posts but listed ${total_so_far}. Its counter is cached for up to 7 days,"
+        warn "so recent deletions explain a difference; otherwise compare the backup with your Studio."
+    fi
 }
 
 check_auth() {
@@ -668,7 +710,7 @@ do_export() {
     local source="$1" output_dir="$2" work_dir
     work_dir="${output_dir}.partial"
     local timestamp previous_dir profile_file config_file studio_records posts_jsonl
-    local total index=0 downloaded=0 missing=0 studio_item post_detail post_status post_id safe_post_id
+    local origin_file origin total index=0 downloaded=0 missing=0 unpublished=0 studio_item post_detail post_status post_id safe_post_id
     local video_url thumbnail_url absolute_url extension relative_path absolute_path content_type
     local video_meta thumbnail_meta files_meta record
 
@@ -693,6 +735,13 @@ do_export() {
     api_request GET "${source}/api/v1/account/info/self"
     require_api_success "Fetching account profile"
     jq -e '.data | type == "object"' <<<"$API_RESPONSE" >/dev/null || die "Account response has an unexpected schema."
+    # Never mix a retained partial run with data of another account or instance.
+    origin_file="$work_dir/.origin"
+    origin=$(printf '%s\t%s' "$source" "$(jq -r '.data.id // empty' <<<"$API_RESPONSE")")
+    if [[ -f "$origin_file" && "$(<"$origin_file")" != "$origin" ]]; then
+        die "${work_dir} belongs to another account or instance. Use --restart or another --output-dir."
+    fi
+    printf '%s\n' "$origin" >"$origin_file"
     printf '%s\n' "$API_RESPONSE" | jq . >"$profile_file"
     echo "  Account: @$(jq -r '.data.username // "unknown"' "$profile_file")"
 
@@ -718,10 +767,15 @@ do_export() {
         printf '  [%s/%s] %s (%s)' "$index" "$total" "$post_id" "$post_status"
         if [[ "$post_status" == "published" ]]; then
             api_request GET "${source}/api/v1/video/$(urlencode "$post_id")"
-            require_api_success "Fetching details for post ${post_id}"
-            jq -e '.data | type == "object"' <<<"$API_RESPONSE" >/dev/null || die "Post ${post_id} detail has an unexpected schema."
-            printf '%s\n' "$API_RESPONSE" | jq . >"$work_dir/raw/posts/${safe_post_id}.json"
-            post_detail=$(jq -c '.data' <<<"$API_RESPONSE")
+            if [[ "$API_HTTP_CODE" == 404 ]]; then
+                printf '\n'
+                warn "Post ${post_id} has no public detail page; alt text, language and labels are not exported."
+            else
+                require_api_success "Fetching details for post ${post_id}"
+                jq -e '.data | type == "object"' <<<"$API_RESPONSE" >/dev/null || die "Post ${post_id} detail has an unexpected schema."
+                printf '%s\n' "$API_RESPONSE" | jq . >"$work_dir/raw/posts/${safe_post_id}.json"
+                post_detail=$(jq -c '.data' <<<"$API_RESPONSE")
+            fi
         fi
 
         video_meta='null'
@@ -742,12 +796,17 @@ do_export() {
                 else
                     missing=$((missing + 1))
                 fi
+            elif [[ "$post_status" != "published" ]]; then
+                # Processing, scheduled and collab posts have no video URL yet.
+                unpublished=$((unpublished + 1))
+                printf ' -> not published yet, metadata only'
             else
                 missing=$((missing + 1))
                 printf ' -> no downloadable video'
             fi
 
-            if [[ -n "$thumbnail_url" ]] && absolute_url=$(absolute_media_url "$source" "$thumbnail_url"); then
+            if [[ -n "$thumbnail_url" ]] && ! is_placeholder_thumbnail "$thumbnail_url" && \
+                absolute_url=$(absolute_media_url "$source" "$thumbnail_url"); then
                 extension=$(media_extension "$absolute_url" jpg)
                 relative_path="thumbnails/${safe_post_id}.${extension}"
                 absolute_path="$work_dir/$relative_path"
@@ -774,17 +833,18 @@ do_export() {
     jq -n --arg format loops-migrator --arg version "$SCRIPT_VERSION" --arg exported_at "$timestamp" \
         --arg source "$source" --slurpfile account "$profile_file" --slurpfile instance "$config_file" \
         --argjson posts "$total" --argjson downloaded "$downloaded" --argjson missing "$missing" \
-        --argjson metadata_only "$METADATA_ONLY" '
+        --argjson unpublished "$unpublished" --argjson metadata_only "$METADATA_ONLY" '
         {format:$format,format_version:1,tool_version:$version,exported_at:$exported_at,
          source_instance:$source,account:$account[0].data,instance:$instance[0].app,
          files:{posts:"posts.json",profile:"profile.json",instance:"instance.json"},
-         counts:{posts:$posts,videos_downloaded:$downloaded,videos_without_local_copy:$missing},
+         counts:{posts:$posts,videos_downloaded:$downloaded,videos_without_local_copy:$missing,unpublished_without_video:$unpublished},
          metadata_only:($metadata_only == 1)}' >"$work_dir/manifest.json"
 
     if [[ "$METADATA_ONLY" -ne 1 && "$missing" -gt 0 ]]; then
         die "Backup is incomplete: ${missing} of ${total} videos have no local copy. Partial data remains in ${work_dir}."
     fi
 
+    rm -f "$origin_file"
     if [[ -e "$output_dir" ]]; then
         previous_dir="${output_dir}.previous-$(date -u '+%Y%m%dT%H%M%SZ')"
         mv "$output_dir" "$previous_dir" || die "Could not retain existing backup as ${previous_dir}."
@@ -794,6 +854,9 @@ do_export() {
     echo ""
     echo "Backup complete: ${output_dir}"
     echo "  Posts: ${total}; videos: ${downloaded}; missing: ${missing}"
+    if [[ "$unpublished" -gt 0 ]]; then
+        warn "${unpublished} unpublished post(s) saved without video. Export again once they are published."
+    fi
 }
 
 do_verify() {
@@ -830,6 +893,14 @@ do_verify() {
         fi
     done < <(jq -c '.[] | .files | [.video,.thumbnail][] | select(. != null)' "$posts")
 
+    if ! jq -e --slurpfile posts "$posts" '.counts as $counts | $counts == null or
+        ($counts.posts == ($posts[0] | length) and
+         $counts.videos_downloaded == ([$posts[0][].files.video | select(. != null)] | length))' \
+        "$manifest" >/dev/null; then
+        warn "posts.json does not match the counts in manifest.json."
+        failed=$((failed + 1))
+    fi
+
     echo "Verified ${checked} media files; ${failed} failures."
     [[ "$failed" -eq 0 ]]
 }
@@ -844,7 +915,7 @@ import_key() {
 
 is_post_imported() {
     local state_file="$1" target="$2" post_id="$3"
-    [[ -f "$state_file" ]] && grep -qxF -- "$(import_key "$target" "$post_id")" "$state_file"
+    [[ -f "$state_file" ]] && grep -qixF -- "$(import_key "$target" "$post_id")" "$state_file"
 }
 
 resolve_backup_file() {
@@ -880,13 +951,59 @@ resolve_backup_file() {
     VERIFIED_PATH="$backup_dir/$relative_path"
 }
 
+lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+image_dimensions() {
+    local image="$1"
+    if command -v sips >/dev/null 2>&1; then
+        sips -g pixelWidth -g pixelHeight "$image" 2>/dev/null | \
+            awk '/pixelWidth/ {w=$2} /pixelHeight/ {h=$2} END {if (w && h) print w "x" h}'
+    elif command -v ffprobe >/dev/null 2>&1; then
+        ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 \
+            "$image" 2>/dev/null </dev/null | head -n 1
+    elif command -v identify >/dev/null 2>&1; then
+        identify -format '%wx%h\n' "$image" 2>/dev/null | head -n 1
+    fi
+}
+
+# Loops accepts custom thumbnails of exactly 1080 x 1920 pixels only, but
+# hands out 720 x 1280 ones itself. Scale 9:16 images; for everything else an
+# empty UPLOAD_THUMBNAIL_PATH lets the target generate its own thumbnail.
+prepare_upload_thumbnail() {
+    local thumbnail_path="$1" dimensions width height scaled
+    UPLOAD_THUMBNAIL_PATH=""
+    [[ -n "$thumbnail_path" ]] || return 0
+    dimensions=$(image_dimensions "$thumbnail_path")
+    [[ "$dimensions" =~ ^([1-9][0-9]*)x([1-9][0-9]*) ]] || return 1
+    width="${BASH_REMATCH[1]}"
+    height="${BASH_REMATCH[2]}"
+    if [[ "$width" -eq 1080 && "$height" -eq 1920 && "$thumbnail_path" != *.gif ]]; then
+        UPLOAD_THUMBNAIL_PATH="$thumbnail_path"
+        return 0
+    fi
+    # Tolerate rounding of a few pixels, but never distort other formats.
+    (( width * 16 - height * 9 <= 64 && height * 9 - width * 16 <= 64 )) || return 1
+    scaled="${IMPORT_TEMP_DIR}/thumbnail.jpg"
+    rm -f "$scaled"
+    if command -v sips >/dev/null 2>&1; then
+        sips -s format jpeg -z 1920 1080 "$thumbnail_path" --out "$scaled" >/dev/null 2>&1
+    elif command -v ffmpeg >/dev/null 2>&1; then
+        ffmpeg -v error -y -i "$thumbnail_path" -frames:v 1 -vf scale=1080:1920 -q:v 2 "$scaled" >/dev/null 2>&1 </dev/null
+    elif command -v convert >/dev/null 2>&1; then
+        convert "$thumbnail_path" -resize '1080x1920!' "$scaled" >/dev/null 2>&1
+    fi
+    [[ -s "$scaled" && "$(file_size "$scaled")" -le 5242880 ]] || return 1
+    UPLOAD_THUMBNAIL_PATH="$scaled"
+}
+
+# Returns 1 for invalid posts and 3 for posts exported without a video.
 prepare_import_item() {
     local backup_dir="$1" item="$2" video_record thumbnail_record extension allowed_formats max_mb max_bytes
     IMPORT_ID=$(jq -r '.id // empty' <<<"$item")
     [[ -n "$IMPORT_ID" ]] || { warn "Backup post has no ID."; return 1; }
 
     video_record=$(jq -c '.files.video // null' <<<"$item")
-    [[ "$video_record" != null ]] || { warn "Post ${IMPORT_ID} has no local video."; return 1; }
+    [[ "$video_record" != null ]] || return 3
     resolve_backup_file "$backup_dir" "$video_record" "video for post ${IMPORT_ID}" || return 1
     IMPORT_VIDEO_PATH="$VERIFIED_PATH"
 
@@ -900,10 +1017,6 @@ prepare_import_item() {
     max_mb=$(jq -r '.media.max_video_size // 40 | tonumber' <<<"$IMPORT_TARGET_CONFIG" 2>/dev/null) || return 1
     [[ "$max_mb" =~ ^[0-9]+([.][0-9]+)?$ ]] || { warn "Target returned an invalid video-size limit."; return 1; }
     max_bytes=$(awk -v mb="$max_mb" 'BEGIN { printf "%.0f", mb * 1024 * 1024 }')
-    [[ "$(file_size "$IMPORT_VIDEO_PATH")" -ge 256000 ]] || {
-        warn "Post ${IMPORT_ID} is smaller than the target minimum of 250 KB."
-        return 1
-    }
     [[ "$(file_size "$IMPORT_VIDEO_PATH")" -le "$max_bytes" ]] || {
         warn "Post ${IMPORT_ID} exceeds the target limit of ${max_mb} MB."
         return 1
@@ -911,20 +1024,22 @@ prepare_import_item() {
 
     IMPORT_THUMBNAIL_PATH=""
     thumbnail_record=$(jq -c '.files.thumbnail // null' <<<"$item")
-    if [[ "$SKIP_THUMBNAILS" -ne 1 && "$thumbnail_record" != null ]]; then
+    if [[ "$SKIP_THUMBNAILS" -ne 1 && "$thumbnail_record" != null ]] && \
+        ! is_placeholder_thumbnail "$(jq -r '.source_url // ""' <<<"$thumbnail_record")"; then
         resolve_backup_file "$backup_dir" "$thumbnail_record" "thumbnail for post ${IMPORT_ID}" || return 1
         IMPORT_THUMBNAIL_PATH="$VERIFIED_PATH"
-        [[ "$(file_size "$IMPORT_THUMBNAIL_PATH")" -le 5242880 ]] || {
-            warn "Thumbnail for post ${IMPORT_ID} exceeds the target limit of 5 MB."
-            return 1
-        }
+        if [[ "$(file_size "$IMPORT_THUMBNAIL_PATH")" -gt 5242880 ]]; then
+            warn "Thumbnail for post ${IMPORT_ID} exceeds the target limit of 5 MB and is left out."
+            IMPORT_THUMBNAIL_PATH=""
+        fi
     fi
 
     IMPORT_DESCRIPTION=$(jq -r '.post.caption // .studio.caption // ""' <<<"$item")
     IMPORT_ALT_TEXT=$(jq -r '.post.media.alt_text // ""' <<<"$item")
     IMPORT_LANG=$(jq -r '.post.lang // ""' <<<"$item")
-    [[ ${#IMPORT_DESCRIPTION} -le 200 ]] || { warn "Post ${IMPORT_ID} caption exceeds 200 characters."; return 1; }
-    [[ ${#IMPORT_ALT_TEXT} -le 2000 ]] || { warn "Post ${IMPORT_ID} alt text exceeds 2000 characters."; return 1; }
+    # jq counts characters in every locale; ${#...} counts bytes under LC_ALL=C.
+    [[ "$(jq -n --arg text "$IMPORT_DESCRIPTION" '$text | length')" -le 200 ]] || { warn "Post ${IMPORT_ID} caption exceeds 200 characters."; return 1; }
+    [[ "$(jq -n --arg text "$IMPORT_ALT_TEXT" '$text | length')" -le 2000 ]] || { warn "Post ${IMPORT_ID} alt text exceeds 2000 characters."; return 1; }
 
     IMPORT_CAN_DOWNLOAD=$(jq -r 'if (.post.permissions.can_download // .studio.permissions.can_download // false) == true then "true" else "false" end' <<<"$item")
     IMPORT_CAN_COMMENT=$(jq -r 'if (.post.permissions.can_comment // .studio.permissions.can_comment // false) == true then "true" else "false" end' <<<"$item")
@@ -947,11 +1062,11 @@ api_upload_video() {
     while true; do
         response_file=$(mktemp)
         headers_file=$(mktemp)
+        # Quoted file names keep curl from splitting paths at ";" or ",".
         local curl_options=(-sS --connect-timeout "$CONNECT_TIMEOUT" --max-time 0
             -D "$headers_file" -o "$response_file" -w '%{http_code}'
             -H 'Accept: application/json' -H 'Expect:'
-            -H "Authorization: Bearer ${API_TOKEN}"
-            -F "video=@${video_path}"
+            -F "video=@\"$(curl_quote "$video_path")\""
             --form-string "description=${description}"
             --form-string "comment_state=$([[ "$can_comment" == true ]] && printf 4 || printf 0)"
             --form-string "can_download=${can_download}"
@@ -962,14 +1077,14 @@ api_upload_video() {
             --form-string "is_sensitive=${is_sensitive}"
             --form-string "contains_ai=${contains_ai}"
             --form-string "contains_ad=${contains_ad}")
-        [[ -n "$thumbnail_path" ]] && curl_options+=(-F "thumbnail=@${thumbnail_path}")
+        [[ -n "$thumbnail_path" ]] && curl_options+=(-F "thumbnail=@\"$(curl_quote "$thumbnail_path")\"")
         [[ -n "$alt_text" ]] && curl_options+=(--form-string "alt_text=${alt_text}")
         [[ -n "$lang" ]] && curl_options+=(--form-string "lang=${lang}")
 
         [[ "$DEBUG" -eq 1 ]] && echo "  -> POST ${target}/api/v1/studio/upload" >&2
         rdelay
         curl_rc=0
-        http_code=$(curl "${curl_options[@]}" "${target}/api/v1/studio/upload") || curl_rc=$?
+        http_code=$(curl_api "${curl_options[@]}" "${target}/api/v1/studio/upload") || curl_rc=$?
         API_RESPONSE=$(<"$response_file")
         API_HTTP_CODE="${http_code:-000}"
         retry_after=$(tr -d '\r' <"$headers_file" | sed -n 's/^[Rr]etry-[Aa]fter:[[:space:]]*//p' | tail -n 1)
@@ -1018,6 +1133,7 @@ do_import() {
     log_file="$backup_dir/import-log.jsonl"
     local backup_source target_config account_name
     local item total index=0 candidate_count=0 skipped_count=0 imported_count=0 failed_count=0 upload_rc
+    local invalid_count=0 unavailable_count=0 item_rc item_id answer
     local receipt imported_at
 
     [[ -n "$API_TOKEN" ]] || die "Provide --token, --token-file, LOOPS_TOKEN or LOOPS_TOKEN_FILE."
@@ -1029,7 +1145,7 @@ do_import() {
     fi
 
     backup_source=$(jq -r '.source_instance // empty' "$manifest")
-    if [[ "$ALLOW_SAME_INSTANCE" -ne 1 && "${backup_source%/}" == "$target" ]]; then
+    if [[ "$ALLOW_SAME_INSTANCE" -ne 1 && "$(lowercase "${backup_source%/}")" == "$(lowercase "$target")" ]]; then
         die "Target equals the backup source. Use --allow-same-instance only if duplicate posts are intentional."
     fi
 
@@ -1050,24 +1166,39 @@ do_import() {
     echo ""
     echo "  Validating media and metadata ..."
     while IFS= read -r item; do
-        prepare_import_item "$backup_dir" "$item" || failed_count=$((failed_count + 1))
-    done < <(jq -c 'reverse[]' "$posts")
-    [[ "$failed_count" -eq 0 ]] || die "Import validation failed for ${failed_count} post(s). Nothing was uploaded."
-
-    while IFS= read -r item; do
-        IMPORT_ID=$(jq -r '.id' <<<"$item")
-        if is_post_imported "$state_file" "$target" "$IMPORT_ID"; then
+        item_id=$(jq -r '.id // empty' <<<"$item")
+        if [[ -n "$item_id" ]] && is_post_imported "$state_file" "$target" "$item_id"; then
             skipped_count=$((skipped_count + 1))
-        else
-            candidate_count=$((candidate_count + 1))
+            continue
         fi
+        item_rc=0
+        prepare_import_item "$backup_dir" "$item" || item_rc=$?
+        case "$item_rc" in
+            0)
+                candidate_count=$((candidate_count + 1))
+                if [[ "$(file_size "$IMPORT_VIDEO_PATH")" -lt 256000 ]]; then
+                    warn "Post ${IMPORT_ID} is smaller than 250 KB; Loops 1.0.0-beta.15 and older refuse such videos."
+                fi
+                ;;
+            3)
+                unavailable_count=$((unavailable_count + 1))
+                warn "Post ${item_id} was exported without a video and is left out."
+                ;;
+            *) invalid_count=$((invalid_count + 1)) ;;
+        esac
     done < <(jq -c 'reverse[]' "$posts")
+    if [[ "$invalid_count" -gt 0 && "$SKIP_INVALID" -ne 1 ]]; then
+        die "Import validation failed for ${invalid_count} post(s). Nothing was uploaded. Use --skip-invalid to import the others."
+    fi
+    [[ "$((candidate_count + skipped_count))" -gt 0 || "$total" -eq 0 ]] || die "The backup contains no importable videos."
 
     echo "  ${candidate_count} post(s) will be re-published; ${skipped_count} already recorded for this target."
+    [[ "$((unavailable_count + invalid_count))" -eq 0 ]] || \
+        echo "  ${unavailable_count} post(s) without video and ${invalid_count} invalid post(s) are left out."
     echo "  Original IDs, URLs, timestamps and engagement cannot be restored."
     echo "  Successful uploads may federate as new posts."
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "Dry run complete: all ${total} post(s) passed local and target-limit validation."
+        echo "Dry run complete: ${candidate_count} post(s) passed local and target-limit validation."
         return 0
     fi
     if [[ "$ASSUME_YES" -ne 1 ]]; then
@@ -1076,18 +1207,29 @@ do_import() {
         [[ "$answer" =~ ^[Yy]$ ]] || { echo "Import cancelled."; return 0; }
     fi
 
+    IMPORT_TEMP_DIR=$(mktemp -d) || die "Could not create a temporary directory."
+    trap 'rm -rf -- "$IMPORT_TEMP_DIR"' EXIT
     touch "$state_file" "$log_file"
     while IFS= read -r item; do
         index=$((index + 1))
-        prepare_import_item "$backup_dir" "$item" || die "Post validation changed during import."
-        if is_post_imported "$state_file" "$target" "$IMPORT_ID"; then
-            echo "  [${index}/${total}] Skipped ${IMPORT_ID} (already imported)"
+        item_id=$(jq -r '.id // empty' <<<"$item")
+        if [[ -n "$item_id" ]] && is_post_imported "$state_file" "$target" "$item_id"; then
+            echo "  [${index}/${total}] Skipped ${item_id} (already imported)"
             continue
         fi
+        item_rc=0
+        prepare_import_item "$backup_dir" "$item" || item_rc=$?
+        if [[ "$item_rc" -eq 3 || ( "$item_rc" -ne 0 && "$SKIP_INVALID" -eq 1 ) ]]; then
+            echo "  [${index}/${total}] Left out ${item_id:-post without ID}"
+            continue
+        fi
+        [[ "$item_rc" -eq 0 ]] || die "Post validation changed during import."
+        prepare_upload_thumbnail "$IMPORT_THUMBNAIL_PATH" || \
+            warn "Thumbnail of ${IMPORT_ID} cannot be brought to 1080 x 1920; the target generates its own."
         printf '  [%s/%s] Uploading %s ... ' "$index" "$total" "$IMPORT_ID"
         write_pending_import "$pending_file" "$target" "$IMPORT_ID"
         upload_rc=0
-        api_upload_video "$target" "$IMPORT_VIDEO_PATH" "$IMPORT_THUMBNAIL_PATH" \
+        api_upload_video "$target" "$IMPORT_VIDEO_PATH" "$UPLOAD_THUMBNAIL_PATH" \
             "$IMPORT_DESCRIPTION" "$IMPORT_ALT_TEXT" "$IMPORT_LANG" "$IMPORT_CAN_DOWNLOAD" \
             "$IMPORT_CAN_COMMENT" "$IMPORT_CAN_DUET" "$IMPORT_CAN_STITCH" "$IMPORT_CAN_EMBED" \
             "$IMPORT_IS_SENSITIVE" "$IMPORT_CONTAINS_AI" "$IMPORT_CONTAINS_AD" || upload_rc=$?
@@ -1117,7 +1259,7 @@ do_import() {
             : >"$pending_file"
             echo "failed (HTTP ${API_HTTP_CODE}): $(json_error_message)"
             if [[ "$API_HTTP_CODE" == 401 || "$API_HTTP_CODE" == 403 ]]; then
-                die "Target authorization failed or its upload policy rejected the account; stopping the import."
+                die "The target refused the upload: missing video:create scope, uploads disabled for the account, or its daily upload limit is reached. Run the same command again later to resume."
             fi
         fi
     done < <(jq -c 'reverse[]' "$posts")
@@ -1157,6 +1299,7 @@ main() {
             --dry-run) DRY_RUN=1; shift ;;
             --yes) ASSUME_YES=1; shift ;;
             --skip-thumbnails) SKIP_THUMBNAILS=1; shift ;;
+            --skip-invalid) SKIP_INVALID=1; shift ;;
             --allow-same-instance) ALLOW_SAME_INSTANCE=1; shift ;;
             --debug) DEBUG=1; shift ;;
             -h|--help) usage; return 0 ;;
@@ -1185,6 +1328,7 @@ main() {
     fi
     API_TOKEN="$token"
     [[ -z "$token_file" ]] || read_token_file "$token_file"
+    [[ "$API_TOKEN" != *[[:space:]]* ]] || die "The token must not contain whitespace."
 
     case "$command_name" in
         check)

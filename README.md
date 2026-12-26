@@ -6,7 +6,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 This script was initially created for my own purpose and is in no way officially connected to [Loops](https://joinloops.org), the Loops developers or the operators of any instance. Use this script at your own risk!
 
-Version 0.3.4 targets the API behavior of Loops `1.0.0-beta.14`. Export and verification are read-only; import uses the authenticated Studio upload endpoint.
+Version 0.4 targets the API behavior of Loops `1.0.0-beta.14` and `1.0.0-beta.15`. Export and verification are read-only; import uses the authenticated Studio upload endpoint.
 
 ## Features
 
@@ -76,8 +76,7 @@ Under the hood, the command follows the official flow: it registers a client wit
 Never put a token into a committed config file or shell history. A permission-restricted token file is the preferred method. To check an existing token:
 
 ```bash
-printf '%s' 'YOUR_ACCESS_TOKEN' > ~/.config/loops-migrator-token
-chmod 600 ~/.config/loops-migrator-token
+(umask 077; read -rs TOKEN; printf '%s' "$TOKEN" > ~/.config/loops-migrator-token)
 
 ./loops-migrator.sh check \
   --source https://your.loops.tld \
@@ -127,7 +126,7 @@ loops_backup/
 
 Each local media entry in `posts.json` records its source URL, byte size, and SHA-256 checksum. Captions/status messages are retained both in the Studio object and, for published posts, in the richer `post` object. That object also contains fields exposed by Loops such as alt text, language, tags, mentions, sensitivity, permissions, dimensions, duration, AI/ad labels, and counters.
 
-Processing items are included in metadata. Loops may not expose a downloadable source URL until processing is complete. A normal media backup therefore stops as incomplete if any listed post has no downloadable video; the `.partial` directory remains available for a later retry. `--metadata-only` intentionally allows those entries.
+Loops exposes no video URL for posts that are still processing, scheduled or awaiting a collaborator. Such posts are saved as metadata only, and the export says so; run it again once they are published. A published post without a downloadable video still stops the backup as incomplete; the `.partial` directory remains available for a later retry.
 
 ## Verify a backup
 
@@ -144,7 +143,7 @@ Import is a controlled re-publication of the exported videos. Run a dry-run firs
 ```bash
 ./loops-migrator.sh import \
   --target https://new-loops-instance.example \
-  --token-file ~/.config/loops-target-token \
+  --token-file ~/.config/loops-migrator-target-token \
   --input-dir ./loops_backup \
   --dry-run
 ```
@@ -154,7 +153,7 @@ If validation succeeds, perform the import:
 ```bash
 ./loops-migrator.sh import \
   --target https://new-loops-instance.example \
-  --token-file ~/.config/loops-target-token \
+  --token-file ~/.config/loops-migrator-target-token \
   --input-dir ./loops_backup
 ```
 
@@ -168,7 +167,11 @@ Supported metadata is mapped back to the Studio upload request:
 - Comment, download, duet, stitch and embed permissions, subject to target-account policy
 - Custom thumbnail, when accepted by the target
 
-Use `--skip-thumbnails` if exported thumbnails do not satisfy the target's current dimensions or format rules. Importing into the original source instance is rejected by default because it creates duplicates; `--allow-same-instance` overrides that protection explicitly.
+Posts exported without a video are left out. If any other post fails validation, nothing is uploaded unless `--skip-invalid` is given.
+
+Loops accepts custom thumbnails of exactly 1080 x 1920 pixels but usually hands out smaller ones. Portrait 9:16 thumbnails are therefore scaled before the upload with `sips` (part of macOS), `ffmpeg` or ImageMagick. Without any of these tools, and for other aspect ratios, the target generates its own thumbnail. `--skip-thumbnails` leaves out all of them.
+
+Importing into the original source instance is rejected by default because it creates duplicates; `--allow-same-instance` overrides that protection explicitly.
 
 ### Import resume and uncertain uploads
 
@@ -198,7 +201,7 @@ Loops does not currently expose a lossless restore endpoint. Imported videos are
 - Pinned order and all server-internal processing state
 - Bit-identical video quality: Loops exposes the optimized video, which the target processes again
 
-The target may enforce different upload formats, file-size limits, daily quotas, account permissions and moderation rules. Custom thumbnails currently need to be JPEG, PNG or WebP, no larger than 5 MB, and exactly 1080 x 1920 pixels. Successful API acceptance means that processing was queued; it does not guarantee that asynchronous transcoding will finish. Imported posts may federate immediately after processing. There is no quiet/local-only import mode in the current Loops upload API.
+The target may enforce different upload formats, file-size limits, daily quotas, account permissions and moderation rules. Mentions in captions are resolved again on the target, so `@name` may point to a different local account there. Successful API acceptance means that processing was queued; it does not guarantee that asynchronous transcoding will finish. Imported posts may federate immediately after processing. There is no quiet/local-only import mode in the current Loops upload API.
 
 ## Retry and timeout settings
 
@@ -248,6 +251,7 @@ Source instance        Local backup                 Target instance
 
 ```bash
 bash tests/test.sh
+bash tests/integration.sh   # needs python3, runs against a local mock server
 ```
 
 ## License
@@ -256,10 +260,10 @@ MIT — see [LICENSE](LICENSE).
 
 ## Star History
 
-<a href="https://www.star-history.com/?repos=netherwraith%2Floops-migrator&type=date&legend=top-left">
+<a href="https://www.star-history.com/?repos=hr4fn46ud%2Floops-migrator&type=date&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=netherwraith/loops-migrator&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=netherwraith/loops-migrator&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=netherwraith/loops-migrator&type=date&legend=top-left" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=hr4fn46ud/loops-migrator&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=hr4fn46ud/loops-migrator&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=hr4fn46ud/loops-migrator&type=date&legend=top-left" />
  </picture>
 </a>

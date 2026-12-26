@@ -2,6 +2,37 @@
 
 All notable changes to Loops Migrator are documented in this file.
 
+## [0.4] - 2026-12-26
+
+### Added
+
+- `--skip-invalid` imports the valid posts even if others fail validation.
+- Integration tests against a local mock of the Loops API, and a CI workflow for Linux and macOS.
+
+### Changed
+
+- Scheduled, processing and collab posts no longer block an export. They are saved as metadata only, and the import leaves them out.
+- A published post without a public detail page no longer aborts the export; it is saved with its Studio data.
+- Videos below 250 KB no longer fail the import validation; the target decides.
+
+### Fixed
+
+- Thumbnails that are not exactly 1080 x 1920 pixels made Loops reject the whole upload (HTTP 422), although Loops itself hands out smaller ones. Portrait thumbnails are now scaled; otherwise the target generates its own.
+- An export with a full last page could abort for up to 7 days after a post was deleted, because Loops caches its post counter.
+- The OAuth callback listener no longer gives up after a favicon request or an idle browser connection.
+- Caption and alt text limits count characters instead of bytes in every locale.
+- Placeholder images are no longer exported as thumbnails, and HTML or JSON error pages no longer as media.
+- A partial export of another account or instance is no longer continued.
+- `verify` detects a `posts.json` that does not match the manifest.
+- Backup paths containing `;` or `,` work for imports.
+
+### Security
+
+- The bearer token is no longer visible in the process list while `curl` runs.
+- Media downloads no longer follow redirects to plain HTTP.
+
+[0.4]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.4
+
 ## [0.3.4] - 2026-11-21
 
 ### Fixed
@@ -14,7 +45,7 @@ All notable changes to Loops Migrator are documented in this file.
 
 - The regression suite grew to 23 tests: coverage for OAuth rate-limit retries and open token-file permissions was added, and the token-file permission check is now portable across platforms.
 
-[0.3.4]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.3.4
+[0.3.4]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.3.4
 
 ## [0.3.3] - 2026-09-06
 
@@ -23,8 +54,8 @@ All notable changes to Loops Migrator are documented in this file.
 - Request the scopes implemented by Loops Server (`user:read`, `video:read` and, for `--write`, `video:create`) instead of the incompatible generic `read`/`write` scopes ([#2]).
 - Clarify that the localhost page is the expected OAuth callback and displays authorization errors returned by the Loops instance.
 
-[0.3.3]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.3.3
-[#2]: https://github.com/netherwraith/loops-migrator/issues/2
+[0.3.3]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.3.3
+[#2]: https://github.com/hr4fn46ud/loops-migrator/issues/2
 
 ## [0.3.2] - 2026-09-06
 
@@ -34,8 +65,8 @@ All notable changes to Loops Migrator are documented in this file.
 - Validate the returned OAuth state and code before exchanging the token.
 - Keep `--manual-code` as an explicit fallback for remote or headless sessions and document its expected browser behavior.
 
-[0.3.2]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.3.2
-[#1]: https://github.com/netherwraith/loops-migrator/issues/1
+[0.3.2]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.3.2
+[#1]: https://github.com/hr4fn46ud/loops-migrator/issues/1
 
 ## [0.3.1] - 2026-09-06
 
@@ -43,7 +74,7 @@ All notable changes to Loops Migrator are documented in this file.
 
 - Send `redirect_uris` as the JSON array required by the current Loops app-registration endpoint, fixing HTTP 422 during `auth`.
 
-[0.3.1]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.3.1
+[0.3.1]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.3.1
 
 ## [0.3] - 2026-09-06
 
@@ -61,7 +92,7 @@ All notable changes to Loops Migrator are documented in this file.
 - Corrected the documented Loops OAuth scopes to the official `read` and `write` scopes.
 - Updated authentication instructions to use the automated flow.
 
-[0.3]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.3
+[0.3]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.3
 
 ## [0.2] - 2026-09-06
 
@@ -81,7 +112,7 @@ All notable changes to Loops Migrator are documented in this file.
 - Clarified that import creates new posts and cannot restore original IDs, URLs, timestamps, engagement, federation identity or bit-identical video quality.
 - Upload retries are deliberately conservative: definite rate limits and pre-connection failures are retried, while uncertain outcomes stop for manual inspection.
 
-[0.2]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.2
+[0.2]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.2
 
 ## [0.1] - 2026-09-06
 
@@ -103,4 +134,4 @@ All notable changes to Loops Migrator are documented in this file.
 - Plain HTTP and unsafe local media schemes are rejected by default.
 - Existing completed backups are never overwritten silently.
 
-[0.1]: https://github.com/netherwraith/loops-migrator/releases/tag/v0.1
+[0.1]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.1
