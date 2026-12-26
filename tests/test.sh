@@ -457,6 +457,17 @@ test_listener_survives_stray_requests() {
     return "$result"
 }
 
+test_listener_starts_without_name_lookup() {
+    local result
+    mkdir -p "$TEST_TMP/slow-dns"
+    printf 'import socket, time\nsocket.getfqdn = lambda name="": time.sleep(60)\n' >"$TEST_TMP/slow-dns/sitecustomize.py"
+    export PYTHONPATH="$TEST_TMP/slow-dns"
+    SECONDS=0
+    (start_oauth_listener && cleanup_oauth_listener) 2>/dev/null
+    result=$?
+    [[ "$result" -eq 0 && "$SECONDS" -lt 10 ]]
+}
+
 test_token_is_not_passed_as_argument() {
     local args_file="$TEST_TMP/curl-args" stdin_file="$TEST_TMP/curl-stdin"
     curl() { printf '%s\n' "$@" >"$args_file"; cat >"$stdin_file"; return 7; }
@@ -510,6 +521,7 @@ test_verify_detects_missing_posts() {
 
 run_test 'full last page with a stale counter is accepted' test_full_last_page_with_stale_counter_is_accepted
 run_test 'OAuth listener survives stray requests' test_listener_survives_stray_requests
+run_test 'OAuth listener starts without a host name lookup' test_listener_starts_without_name_lookup
 run_test 'token is not passed as a curl argument' test_token_is_not_passed_as_argument
 run_test 'invalid posts can be skipped explicitly' test_invalid_post_can_be_skipped
 run_test 'caption limit counts characters' test_caption_limit_counts_characters

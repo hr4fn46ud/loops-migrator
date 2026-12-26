@@ -11,7 +11,8 @@ import re
 import struct
 import sys
 import zlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import ThreadingTCPServer
 from urllib.parse import parse_qs, urlparse
 
 port_path, log_path = sys.argv[1:3]
@@ -144,7 +145,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"data": [], "error": {"code": "ok"}})
 
 
-server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+# Not HTTPServer: its host name lookup can take many seconds on macOS.
+ThreadingTCPServer.daemon_threads = True
+server = ThreadingTCPServer(("127.0.0.1", 0), Handler)
 with open(port_path + ".tmp", "w", encoding="ascii") as output:
     output.write(str(server.server_address[1]))
 os.replace(port_path + ".tmp", port_path)

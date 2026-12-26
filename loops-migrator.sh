@@ -232,7 +232,8 @@ import os
 import sys
 import tempfile
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlparse
 
 result_path = sys.argv[1]
@@ -289,8 +290,9 @@ class CallbackHandler(BaseHTTPRequestHandler):
 
 
 # The socket is bound before the port is reported, so the redirect URI can
-# never reference a port another process has taken.
-server = HTTPServer(("127.0.0.1", 0), CallbackHandler)
+# never reference a port another process has taken. HTTPServer would also look
+# up the host name of 127.0.0.1, which can take longer than 15s on macOS.
+server = TCPServer(("127.0.0.1", 0), CallbackHandler)
 with open(port_path + ".tmp", "w", encoding="ascii") as port_output:
     port_output.write(str(server.server_address[1]))
 os.replace(port_path + ".tmp", port_path)
