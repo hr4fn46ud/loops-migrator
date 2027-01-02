@@ -6,7 +6,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 This script was initially created for my own purpose and is in no way officially connected to [Loops](https://joinloops.org), the Loops developers or the operators of any instance. Use this script at your own risk!
 
-Version 0.4 targets the API behavior of Loops `1.0.0-beta.14` and `1.0.0-beta.15`. Export and verification are read-only; import uses the authenticated Studio upload endpoint.
+Version 0.4.1 targets the API behavior of Loops `1.0.0-beta.14` and `1.0.0-beta.15`. Export and verification are read-only; import uses the authenticated Studio upload endpoint.
 
 ## Features
 
@@ -157,7 +157,7 @@ If validation succeeds, perform the import:
   --input-dir ./loops_backup
 ```
 
-The script verifies every video and thumbnail against its recorded size and SHA-256 checksum before asking for confirmation. Posts are uploaded oldest first so their relative order is retained. In non-interactive environments, add `--yes`.
+The backup directory must be writable, because the script records its progress there. The script verifies every video and thumbnail against its recorded size and SHA-256 checksum before asking for confirmation. Posts are uploaded oldest first so their relative order is retained. In non-interactive environments, add `--yes`.
 
 Supported metadata is mapped back to the Studio upload request:
 

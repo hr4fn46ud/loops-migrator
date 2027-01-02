@@ -7,7 +7,7 @@
 
 set -o pipefail
 
-SCRIPT_VERSION="0.4"
+SCRIPT_VERSION="0.4.1"
 DEFAULT_SOURCE="${LOOPS_SOURCE:-https://your.loops.tld}"
 REQUEST_DELAY="${REQUEST_DELAY:-0.5}"
 MAX_RETRIES="${MAX_RETRIES:-3}"
@@ -87,6 +87,7 @@ EOF
 
 die() { echo "  x $*" >&2; exit 1; }
 warn() { echo "  ! $*" >&2; }
+write_failed() { die "Could not write ${1}. Check free space and permissions."; }
 rdelay() { sleep "$REQUEST_DELAY"; }
 
 require_option_value() {
@@ -465,10 +466,12 @@ do_auth() {
     fi
 
     echo "  Exchanging authorization code ..."
-    token_payload=$(jq -nc --arg client_id "$client_id" --arg client_secret "$client_secret" \
-        --arg redirect "$redirect_uri" --arg code "$authorization_code" --arg scope "$scopes" \
-        '{grant_type:"authorization_code",client_id:$client_id,client_secret:$client_secret,
-          redirect_uri:$redirect,code:$code,scope:$scope}')
+    # Secret and code go through stdin so they never show up in the process list.
+    token_payload=$(printf '%s\n%s' "$client_secret" "$authorization_code" | \
+        jq -Rsc --arg client_id "$client_id" --arg redirect "$redirect_uri" --arg scope "$scopes" '
+        split("\n") | {grant_type:"authorization_code",client_id:$client_id,client_secret:.[0],
+          redirect_uri:$redirect,code:(.[1:] | join("\n")),scope:$scope}') || \
+        die "Could not build the OAuth token request."
     oauth_post "${source}/oauth/token" "$token_payload"
     client_secret=''
     token_payload=''
@@ -658,8 +661,8 @@ file_metadata() {
 fetch_studio_posts() {
     local source="$1" records_file="$2" raw_pages_dir="$3"
     local cursor="" seen_cursors="" page=0 count next total_so_far=0 encoded request_url reported
-    : >"$records_file"
-    mkdir -p "$raw_pages_dir"
+    mkdir -p "$raw_pages_dir" || die "Could not create ${raw_pages_dir}."
+    : >"$records_file" || write_failed "$records_file"
 
     while true; do
         page=$((page + 1))
@@ -673,8 +676,9 @@ fetch_studio_posts() {
         jq -e '(.data | type == "array") and
             ((.meta.next_cursor? == null) or (.meta.next_cursor? | type == "string"))' \
             <<<"$API_RESPONSE" >/dev/null || die "Studio page ${page} has an unexpected schema."
-        printf '%s\n' "$API_RESPONSE" | jq . >"${raw_pages_dir}/page-$(printf '%04d' "$page").json"
-        jq -c '.data[]' <<<"$API_RESPONSE" >>"$records_file"
+        printf '%s\n' "$API_RESPONSE" | jq . >"${raw_pages_dir}/page-$(printf '%04d' "$page").json" || \
+            write_failed "$raw_pages_dir"
+        jq -c '.data[]' <<<"$API_RESPONSE" >>"$records_file" || write_failed "$records_file"
         count=$(jq '.data | length' <<<"$API_RESPONSE")
         total_so_far=$((total_so_far + count))
         next=$(jq -r '.meta.next_cursor? // empty' <<<"$API_RESPONSE")
@@ -723,7 +727,8 @@ do_export() {
     if [[ "$RESTART" -eq 1 && -d "$work_dir" ]]; then
         rm -rf -- "$work_dir"
     fi
-    mkdir -p "$work_dir/raw/studio-pages" "$work_dir/raw/posts" "$work_dir/videos" "$work_dir/thumbnails"
+    mkdir -p "$work_dir/raw/studio-pages" "$work_dir/raw/posts" "$work_dir/videos" "$work_dir/thumbnails" || \
+        die "Could not create ${work_dir}."
     profile_file="$work_dir/profile.json"
     config_file="$work_dir/instance.json"
     studio_records="$work_dir/raw/studio-posts.jsonl"
@@ -743,18 +748,18 @@ do_export() {
     if [[ -f "$origin_file" && "$(<"$origin_file")" != "$origin" ]]; then
         die "${work_dir} belongs to another account or instance. Use --restart or another --output-dir."
     fi
-    printf '%s\n' "$origin" >"$origin_file"
-    printf '%s\n' "$API_RESPONSE" | jq . >"$profile_file"
+    printf '%s\n' "$origin" >"$origin_file" || write_failed "$origin_file"
+    printf '%s\n' "$API_RESPONSE" | jq . >"$profile_file" || write_failed "$profile_file"
     echo "  Account: @$(jq -r '.data.username // "unknown"' "$profile_file")"
 
     api_request GET "${source}/api/v1/config"
     require_api_success "Fetching instance configuration"
-    printf '%s\n' "$API_RESPONSE" | jq . >"$config_file"
+    printf '%s\n' "$API_RESPONSE" | jq . >"$config_file" || write_failed "$config_file"
 
     echo "  Fetching Studio posts ..."
     fetch_studio_posts "$source" "$studio_records" "$work_dir/raw/studio-pages"
     total=$(wc -l <"$studio_records" | tr -d '[:space:]')
-    : >"$posts_jsonl"
+    : >"$posts_jsonl" || write_failed "$posts_jsonl"
     echo "  Found ${total} uploaded posts."
 
     while IFS= read -r studio_item || [[ -n "$studio_item" ]]; do
@@ -775,7 +780,8 @@ do_export() {
             else
                 require_api_success "Fetching details for post ${post_id}"
                 jq -e '.data | type == "object"' <<<"$API_RESPONSE" >/dev/null || die "Post ${post_id} detail has an unexpected schema."
-                printf '%s\n' "$API_RESPONSE" | jq . >"$work_dir/raw/posts/${safe_post_id}.json"
+                printf '%s\n' "$API_RESPONSE" | jq . >"$work_dir/raw/posts/${safe_post_id}.json" || \
+                    write_failed "$work_dir/raw/posts/${safe_post_id}.json"
                 post_detail=$(jq -c '.data' <<<"$API_RESPONSE")
             fi
         fi
@@ -792,7 +798,8 @@ do_export() {
                 absolute_path="$work_dir/$relative_path"
                 if download_media "$absolute_url" "$absolute_path" "video ${post_id}"; then
                     content_type="$DOWNLOAD_CONTENT_TYPE"
-                    video_meta=$(file_metadata "$relative_path" "$absolute_url" "$absolute_path" "$content_type")
+                    video_meta=$(file_metadata "$relative_path" "$absolute_url" "$absolute_path" "$content_type") || \
+                        die "Could not record ${relative_path}."
                     downloaded=$((downloaded + 1))
                     printf ' -> %s' "$relative_path"
                 else
@@ -814,7 +821,8 @@ do_export() {
                 absolute_path="$work_dir/$relative_path"
                 if download_media "$absolute_url" "$absolute_path" "thumbnail ${post_id}"; then
                     content_type="$DOWNLOAD_CONTENT_TYPE"
-                    thumbnail_meta=$(file_metadata "$relative_path" "$absolute_url" "$absolute_path" "$content_type")
+                    thumbnail_meta=$(file_metadata "$relative_path" "$absolute_url" "$absolute_path" "$content_type") || \
+                        die "Could not record ${relative_path}."
                 else
                     warn "Thumbnail unavailable for post ${post_id}."
                 fi
@@ -825,11 +833,14 @@ do_export() {
         files_meta=$(jq -nc --argjson video "$video_meta" --argjson thumbnail "$thumbnail_meta" \
             '{video:$video,thumbnail:$thumbnail}')
         record=$(jq -nc --argjson studio "$studio_item" --argjson post "$post_detail" \
-            --argjson files "$files_meta" '{id:($studio.id|tostring),studio:$studio,post:$post,files:$files}')
-        printf '%s\n' "$record" >>"$posts_jsonl"
+            --argjson files "$files_meta" '{id:($studio.id|tostring),studio:$studio,post:$post,files:$files}') || \
+            die "Could not assemble the record for post ${post_id}."
+        printf '%s\n' "$record" >>"$posts_jsonl" || write_failed "$posts_jsonl"
     done <"$studio_records"
 
-    jq -s '.' "$posts_jsonl" >"$work_dir/posts.json"
+    jq -s '.' "$posts_jsonl" >"$work_dir/posts.json" || write_failed "$work_dir/posts.json"
+    jq -e --argjson total "$total" 'length == $total' "$work_dir/posts.json" >/dev/null || \
+        die "posts.json does not contain all ${total} posts. Partial data remains in ${work_dir}."
     rm -f "$posts_jsonl"
     timestamp=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     jq -n --arg format loops-migrator --arg version "$SCRIPT_VERSION" --arg exported_at "$timestamp" \
@@ -840,7 +851,7 @@ do_export() {
          source_instance:$source,account:$account[0].data,instance:$instance[0].app,
          files:{posts:"posts.json",profile:"profile.json",instance:"instance.json"},
          counts:{posts:$posts,videos_downloaded:$downloaded,videos_without_local_copy:$missing,unpublished_without_video:$unpublished},
-         metadata_only:($metadata_only == 1)}' >"$work_dir/manifest.json"
+         metadata_only:($metadata_only == 1)}' >"$work_dir/manifest.json" || write_failed "$work_dir/manifest.json"
 
     if [[ "$METADATA_ONLY" -ne 1 && "$missing" -gt 0 ]]; then
         die "Backup is incomplete: ${missing} of ${total} videos have no local copy. Partial data remains in ${work_dir}."
@@ -1120,10 +1131,12 @@ api_upload_video() {
 
 write_pending_import() {
     local pending_file="$1" target="$2" post_id="$3" temporary_file
-    temporary_file=$(mktemp "${pending_file}.XXXXXX")
-    import_key "$target" "$post_id" >"$temporary_file"
-    printf '\n' >>"$temporary_file"
-    mv "$temporary_file" "$pending_file"
+    temporary_file=$(mktemp "${pending_file}.XXXXXX") || return 1
+    if ! printf '%s\n' "$(import_key "$target" "$post_id")" >"$temporary_file" || \
+        ! mv "$temporary_file" "$pending_file"; then
+        rm -f "$temporary_file"
+        return 1
+    fi
 }
 
 do_import() {
@@ -1211,7 +1224,9 @@ do_import() {
 
     IMPORT_TEMP_DIR=$(mktemp -d) || die "Could not create a temporary directory."
     trap 'rm -rf -- "$IMPORT_TEMP_DIR"' EXIT
-    touch "$state_file" "$log_file"
+    # Without a writable state the next run would upload every post again.
+    touch "$state_file" "$log_file" || \
+        die "Cannot record the import state in ${backup_dir}. Nothing was uploaded; make the backup directory writable."
     while IFS= read -r item; do
         index=$((index + 1))
         item_id=$(jq -r '.id // empty' <<<"$item")
@@ -1229,16 +1244,21 @@ do_import() {
         prepare_upload_thumbnail "$IMPORT_THUMBNAIL_PATH" || \
             warn "Thumbnail of ${IMPORT_ID} cannot be brought to 1080 x 1920; the target generates its own."
         printf '  [%s/%s] Uploading %s ... ' "$index" "$total" "$IMPORT_ID"
-        write_pending_import "$pending_file" "$target" "$IMPORT_ID"
+        if ! write_pending_import "$pending_file" "$target" "$IMPORT_ID"; then
+            echo "not started"
+            die "Cannot write ${pending_file}. Post ${IMPORT_ID} was not uploaded."
+        fi
         upload_rc=0
         api_upload_video "$target" "$IMPORT_VIDEO_PATH" "$UPLOAD_THUMBNAIL_PATH" \
             "$IMPORT_DESCRIPTION" "$IMPORT_ALT_TEXT" "$IMPORT_LANG" "$IMPORT_CAN_DOWNLOAD" \
             "$IMPORT_CAN_COMMENT" "$IMPORT_CAN_DUET" "$IMPORT_CAN_STITCH" "$IMPORT_CAN_EMBED" \
             "$IMPORT_IS_SENSITIVE" "$IMPORT_CONTAINS_AI" "$IMPORT_CONTAINS_AD" || upload_rc=$?
         if [[ "$upload_rc" -eq 0 ]]; then
-            import_key "$target" "$IMPORT_ID" >>"$state_file"
-            printf '\n' >>"$state_file"
-            : >"$pending_file"
+            if ! printf '%s\n' "$(import_key "$target" "$IMPORT_ID")" >>"$state_file"; then
+                echo "uploaded, but not recorded"
+                die "Cannot write ${state_file}. Post ${IMPORT_ID} exists on the target; the pending marker was retained. Record it as described in the README before the next run."
+            fi
+            : >"$pending_file" || die "Cannot clear ${pending_file}. Post ${IMPORT_ID} was uploaded and recorded; clear the marker manually."
             imported_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
             if jq -e . <<<"$API_RESPONSE" >/dev/null 2>&1; then
                 receipt=$(jq -nc --arg target "$target" --arg source_id "$IMPORT_ID" \
@@ -1249,7 +1269,7 @@ do_import() {
                     --arg imported_at "$imported_at" --arg response "$API_RESPONSE" \
                     '{target:$target,source_id:$source_id,imported_at:$imported_at,response:$response}')
             fi
-            printf '%s\n' "$receipt" >>"$log_file"
+            printf '%s\n' "$receipt" >>"$log_file" || warn "Could not add post ${IMPORT_ID} to ${log_file}."
             imported_count=$((imported_count + 1))
             echo "uploaded; processing on target"
         else
@@ -1317,7 +1337,7 @@ main() {
             [[ -n "${HOME:-}" ]] || die "HOME is not set; provide --token-file FILE."
             token_file="${HOME}/.config/loops-migrator-token"
         fi
-        source=$(normalise_source "$source")
+        source=$(normalise_source "$source") || exit 1
         do_auth "$source" "$token_file" "$client_name"
         return 0
     fi
@@ -1334,26 +1354,26 @@ main() {
 
     case "$command_name" in
         check)
-            source=$(normalise_source "$source")
+            source=$(normalise_source "$source") || exit 1
             [[ -n "$API_TOKEN" ]] || die "Provide a bearer token."
             check_auth "$source"
             ;;
         export)
-            source=$(normalise_source "$source")
+            source=$(normalise_source "$source") || exit 1
             [[ -n "$output_dir" ]] || output_dir="loops_backup_$(date -u '+%Y%m%dT%H%M%SZ')"
-            output_dir=$(normalise_output_dir "$output_dir")
+            output_dir=$(normalise_output_dir "$output_dir") || exit 1
             do_export "$source" "$output_dir"
             ;;
         verify)
             [[ -n "$output_dir" ]] || die "verify requires --output-dir DIR."
-            output_dir=$(normalise_output_dir "$output_dir")
+            output_dir=$(normalise_output_dir "$output_dir") || exit 1
             do_verify "$output_dir"
             ;;
         import)
             [[ -n "$target" ]] || die "import requires --target URL."
             [[ -n "$input_dir" ]] || die "import requires --input-dir DIR."
-            target=$(normalise_source "$target")
-            input_dir=$(normalise_output_dir "$input_dir")
+            target=$(normalise_source "$target") || exit 1
+            input_dir=$(normalise_output_dir "$input_dir") || exit 1
             do_import "$target" "$input_dir"
             ;;
     esac

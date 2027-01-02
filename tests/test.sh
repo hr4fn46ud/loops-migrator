@@ -101,7 +101,7 @@ file_permission_mode() {
 test_auth_flow_registers_exchanges_and_saves_token() {
     local token_file="$TEST_TMP/auth-token" call_file="$TEST_TMP/oauth-calls"
     local registration_file="$TEST_TMP/registration.json" exchange_file="$TEST_TMP/exchange.json"
-    local checked_file="$TEST_TMP/auth-checked" output mode
+    local checked_file="$TEST_TMP/auth-checked" jq_args_file="$TEST_TMP/auth-jq-args" output mode
     printf '0\n' >"$call_file"
     output=$( (
         REQUEST_DELAY=0
@@ -127,6 +127,7 @@ test_auth_flow_registers_exchanges_and_saves_token() {
             [[ "$1" == 'https://loops.example' && "$API_TOKEN" == 'access-token' ]] || return 1
             touch "$checked_file"
         }
+        jq() { printf '%s\n' "$@" >>"$jq_args_file"; command jq "$@"; }
         do_auth 'https://loops.example' "$token_file" 'Loops Migrator Test' <<<'authorization-code'
     ) 2>&1) || return 1
     mode=$(file_permission_mode "$token_file")
@@ -134,7 +135,8 @@ test_auth_flow_registers_exchanges_and_saves_token() {
         [[ "$mode" == 600 ]] &&
         [[ -e "$checked_file" ]] &&
         jq -e '.client_name == "Loops Migrator Test" and .redirect_uris == ["urn:ietf:wg:oauth:2.0:oob"] and .scopes == "user:read video:read video:create"' "$registration_file" >/dev/null &&
-        jq -e '.grant_type == "authorization_code" and .code == "authorization-code" and .scope == "user:read video:read video:create"' "$exchange_file" >/dev/null &&
+        jq -e '.grant_type == "authorization_code" and .client_secret == "client-secret" and .code == "authorization-code" and .scope == "user:read video:read video:create"' "$exchange_file" >/dev/null &&
+        ! grep -qE 'client-secret|authorization-code' "$jq_args_file" &&
         [[ "$output" == *'/oauth/authorize?'* ]] &&
         [[ "$output" != *'client-secret'* && "$output" != *'access-token'* ]]
 }
@@ -426,15 +428,68 @@ test_oauth_post_retries_rate_limit() {
 }
 
 test_read_token_file_warns_on_open_permissions() {
-    local token_file="$TEST_TMP/open-perm-token" output
-    umask 022
+    local token_file="$TEST_TMP/open-perm-token" log="$TEST_TMP/open-perm-log"
     printf 'secret-token\n' >"$token_file"
     chmod 644 "$token_file"
-    output=$(read_token_file "$token_file" 2>&1)
-    [[ "$output" == *'readable by group or others'* ]] &&
-        [[ "$API_TOKEN" == 'secret-token' ]]
     API_TOKEN=""
+    read_token_file "$token_file" 2>"$log"
+    [[ "$(<"$log")" == *'readable by group or others'* && "$API_TOKEN" == 'secret-token' ]] || return 1
     chmod 600 "$token_file"
+    read_token_file "$token_file" 2>"$log"
+    [[ ! -s "$log" ]]
+}
+
+test_invalid_arguments_stop_before_any_work() {
+    local work="$TEST_TMP/invalid-arguments" output
+    mkdir -p "$work"
+    output=$(cd "$work" && "$BASH" "$SCRIPT" export --source http://loops.example --token t --output-dir x 2>&1) && return 1
+    [[ "$output" == *'Invalid HTTPS instance URL'* && "$output" != *'Loops backup'* ]] || return 1
+    output=$(cd "$work" && "$BASH" "$SCRIPT" export --source https://loops.example --token t --output-dir / 2>&1) && return 1
+    [[ "$output" == *'Unsafe output directory'* && "$output" != *'Loops backup'* && -z "$(ls -A "$work")" ]]
+}
+
+test_export_fails_when_index_cannot_be_written() {
+    local backup="$TEST_TMP/unwritable-index" output
+    # A directory in place of posts.json makes the write fail, even for root.
+    mkdir -p "$backup.partial/posts.json"
+    api_request() {
+        API_HTTP_CODE=200
+        case "$2" in
+            */studio/posts*) API_RESPONSE='{"data":[{"id":"1","status":"published"}],"meta":{"next_cursor":null}}' ;;
+            *) API_RESPONSE='{"data":{"id":"7"},"app":{}}' ;;
+        esac
+    }
+    METADATA_ONLY=1
+    output=$(API_TOKEN=token do_export 'https://loops.example' "$backup" 2>&1) && return 1
+    [[ "$output" == *'Could not write'*'posts.json'* && "$output" != *'Backup complete'* && ! -e "$backup" ]]
+}
+
+test_import_without_marker_uploads_nothing() {
+    local backup="$TEST_TMP/no-marker" uploads="$TEST_TMP/no-marker-uploads" output
+    make_import_fixture "$backup"
+    api_request() { mock_import_api "$@"; }
+    api_upload_video() { echo upload >>"$uploads"; API_HTTP_CODE=200; API_RESPONSE='{}'; }
+    mktemp() {
+        case "${1:-}" in *.import_pending.*) return 1 ;; esac
+        command mktemp "$@"
+    }
+    API_TOKEN=token
+    ASSUME_YES=1
+    output=$(do_import 'https://target.example' "$backup" 2>&1) && return 1
+    [[ "$output" == *'was not uploaded'* && ! -e "$uploads" ]]
+}
+
+test_import_stops_when_state_cannot_be_recorded() {
+    local backup="$TEST_TMP/no-state" uploads="$TEST_TMP/no-state-uploads" output
+    make_import_fixture "$backup"
+    mkdir "$backup/.imported_posts"
+    api_request() { mock_import_api "$@"; }
+    api_upload_video() { echo upload >>"$uploads"; API_HTTP_CODE=200; API_RESPONSE='{}'; }
+    API_TOKEN=token
+    ASSUME_YES=1
+    output=$(do_import 'https://target.example' "$backup" 2>&1) && return 1
+    [[ "$output" == *'pending marker was retained'* && "$(wc -l <"$uploads" | tr -d '[:space:]')" -eq 1 ]] &&
+        grep -qxF "$(import_key 'https://target.example' 1)" "$backup/.import_pending"
 }
 
 test_full_last_page_with_stale_counter_is_accepted() {
@@ -550,6 +605,10 @@ run_test 'upload retries a definite rate limit' test_upload_retries_rate_limit
 run_test 'upload timeout is not blindly retried' test_upload_timeout_is_not_retried
 run_test 'OAuth request retries a definite rate limit' test_oauth_post_retries_rate_limit
 run_test 'token file with open permissions triggers a warning' test_read_token_file_warns_on_open_permissions
+run_test 'invalid arguments stop before any work' test_invalid_arguments_stop_before_any_work
+run_test 'export fails when its index cannot be written' test_export_fails_when_index_cannot_be_written
+run_test 'import without a pending marker uploads nothing' test_import_without_marker_uploads_nothing
+run_test 'import stops when its state cannot be recorded' test_import_stops_when_state_cannot_be_recorded
 
 echo "${passed} passed, ${failed} failed"
 [[ "$failed" -eq 0 ]]

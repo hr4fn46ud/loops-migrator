@@ -2,6 +2,21 @@
 
 All notable changes to Loops Migrator are documented in this file.
 
+## [0.4.1] - 2027-01-02
+
+### Fixed
+
+- An import from a backup directory that is not writable uploaded every post without recording it, so the next run created duplicates. It now stops before the first upload, and keeps the pending marker if a finished upload cannot be recorded.
+- An export on a full disk could report "Backup complete" with an empty `posts.json`. Every write is now checked, and the index must contain all posts.
+- An invalid instance URL or an unsafe directory now ends the script immediately instead of continuing with an empty value.
+- The regression test for open token-file permissions could never fail.
+
+### Security
+
+- The OAuth client secret and authorization code are no longer visible in the process list while `jq` runs.
+
+[0.4.1]: https://github.com/hr4fn46ud/loops-migrator/releases/tag/v0.4.1
+
 ## [0.4] - 2026-12-26
 
 ### Added
